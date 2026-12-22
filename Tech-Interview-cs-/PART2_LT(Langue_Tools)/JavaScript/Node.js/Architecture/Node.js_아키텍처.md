@@ -117,6 +117,8 @@ immediate in I/O
 timer in I/O
 ```
 
+**관찰값** · `다음 작업` -> `읽기 완료 true` -> `immediate in I/O` -> `timer in I/O`
+
 파일 읽기를 등록한 뒤 현재 코드는 계속 진행. I/O 콜백 안에서 `setImmediate`가 `setTimeout(..., 0)`보다 먼저 실행
 
 ### 3.2 단계와 큐
