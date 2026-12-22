@@ -191,3 +191,137 @@ battleInRoomA();
 ## 4. 서버 아키텍처 패턴
 
 ### 4.1 계층형 구조: 요청과 응답 분리
+
+```text
+GET /me/characters
+  -> Router     경로와 메서드 결정
+  -> Handler    인증한 계정과 입력 범위 확인
+  -> UseCase    이 사용자가 볼 수 있는 캐릭터 선택
+  -> Repository 계정 범위로 DB 조회
+  -> Mapper     공개 필드만 JSON으로 변환
+```
+
+```js
+// layered.cjs
+const { error } = require("node:console");
+const http = require("node:http");
+
+// Repository: 저장소 접근만 담당 (예제에서 메모리)
+const characterRepository = {
+  rows: [
+    {
+      id: 1,
+      accountId: "acc-1",
+      name: "기사",
+      level: 12,
+      internalMemo: "GM 확인",
+    },
+    { id: 2, accountId: "acc-2", name: "궁수", level: 7, internalMemo: "" },
+  ],
+  async findByAccount(accountId) {
+    return this.rows.filter((row) => row.accountId === accountId);
+  },
+};
+
+// UseCase: HTTP모른다. 배치나 소켓에서 재사용 할 수 있음
+const listCharacters = (repository) => (accountId) =>
+  repository.findByAccount(accountId);
+
+// Mapper: 공개 필드만 내보낸다
+const toResponse = ({ id, name, level }) => ({ id, name, level });
+
+// Handler: 인증과 HTTP 변환
+const sessions = new Map([["token-1", "acc-1"]]); // 예제용 세션
+const createHandler = (useCase) => async (req, res) => {
+  const send = (status, body) => {
+    res.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+    });
+    res.end(JSON.stringify(body));
+  };
+  try {
+    if (req.method !== "GET" || req.url !== "/me/characters") {
+      return send(404, { error: "NOT_FOUND" });
+    }
+    const accountId = sessions.get(req.headers.authorization);
+    if (!accountId) {
+      return send(401, { error: "UNAUTHORIZED " });
+    }
+    const characters = await useCase(accountId);
+    send(200, characters.map(toResponse));
+  } catch (err) {
+    console.error(err);
+    send(500, { error: "INTERNAL" }); // 내부 오류 내용은 노출하지 않음
+  }
+};
+
+// 조립
+const server = http.createServer(
+  createHandler(listCharacters(characterRepository)),
+);
+
+server.listen(0, "127.0.0.1", async () => {
+  const url = `http://127.0.0.1:${server.address().port}/me/characters`;
+  const ok = await fetch(url, { headers: { authorization: "token-1" } });
+  console.log(ok.status, await ok.text());
+  const denied = await fetch(url);
+  console.log(denied.status, await denied.text());
+  server.close();
+});
+```
+
+계정 ID는 요청 본문이 아닌 **인증 결과**에서 가져온다. 그래야 다른 사람의 캐릭터를 조회할 수 없다.
+
+### 4.2 상태 소유권과 동시성
+
+**한 스레드에서도 경쟁은 생긴다** `await` 사이에 다른 요청의 코드가 실행되기 때문
+
+```js
+// race.cjs
+const { setTimeout: sleep } = require("node:timers/promises");
+
+let gold = 100;
+const read = async () => {
+  await sleep(10);
+  return gold;
+};
+
+const write = async (value) => {
+  await sleep(10);
+  gold = value;
+};
+
+async function addGold(amount) {
+  const current = await read();
+  await write(current + amount);
+}
+
+// 같은 key의 작업을 한 줄로 세우는 직렬화 큐
+const tails = new Map();
+function serialize(key, task) {
+  const run = (tails.get(key) ?? Promise.resolve()).then(task);
+  const tail = run
+    .catch(() => {})
+    .finally(() => {
+      if (tails.get(key) === tail) {
+        tails.delete(key);
+      }
+    });
+  tails.set(key, tail);
+  return run;
+}
+
+(async () => {
+  await Promise.all([addGold(50), addGold(50)]);
+  console.log("직렬화 없음:", gold); // 150 (50이 사라짐)
+
+  gold = 100;
+  await Promise.all([
+    serialize("acc-1", () => addGold(50)),
+    serialize("acc-1", () => addGold(50)),
+  ]);
+  console.log("직렬화 있음:", gold); // 200
+})();
+```
+
+직렬화 큐는 **프로세스 하나 안에서만** 유효. 영구 지급은 DB의 고유 제약과 조건부 변경으로 보호.
