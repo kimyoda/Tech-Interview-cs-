@@ -297,3 +297,164 @@ console.log("같은 객체:", first === second);
 외부 결제 모듈은 처리가 끝나면 콜백을 부른다. 우리 코드는 `await`로 결과를 받고, 성공 여부를 바로 읽고 싶음
 
 **확인 부분** `charge` 양쪽에 필드 이름과 비동기 처리 방식이 어떻게 바뀌는지 확인
+
+```js
+// adapter.cjs - 외부 SDK를 감싼다
+// 외부에서 받은 SDK라고 가정
+const externalSdk = {
+  requestPay({ ref_no, amt }, callback) {
+    setImmediate(() =>
+      callback(null, { rc: amt > 0 ? "0000" : "9001", tid: `T-${ref_no}` }),
+    );
+  },
+};
+
+// 우리 서비스가 원하는 모양: charge({ orderId, amount }) → { ok, transactionId }
+const createPaymentAdapter = (sdk) => ({
+  charge: ({ orderId, amount }) =>
+    new Promise((resolve, reject) => {
+      sdk.requestPay({ ref_no: orderId, amt: amount }, (err, res) => {
+        if (err) {
+          return reject(err);
+        }
+        resolve({
+          ok: res.rc === "0000",
+          transactionId: res.rc === "0000" ? res.tid : null,
+        });
+      });
+    }),
+});
+
+(async () => {
+  const payment = createPaymentAdapter(externalSdk);
+  console.log(await payment.charge({ orderId: "o-1", amount: 15000 }));
+  console.log(await payment.charge({ orderId: "o-2", amount: 0 }));
+})();
+```
+
+1. 호출자가 `orderId`와 `amount`를 넘기면 어댑터가 이를 `ref_no`와 `amt`로 바꾼다
+2. 외부 모듈이 콜백으로 돌려준 `rc`가 `'0000'` 이면 승인으로 해석, `tid`를 거래 번호로 매핑
+3. 승인과 거절 모두 결과 객체로 반환. 콜백 자체에 오류가 전달되면 Promise를 거부
+
+**출력:**
+
+```text
+{ ok: true, transactionId: 'T-o-1' }
+{ ok: false, transactionId: null }
+```
+
+외부 모듈의 코드 체계가 바뀌면 이 변환을 수정. 시스템 오류와 정상적으로 처리된 거절을 구별할 수 있어야한다
+
+<a id="e4"></a>
+
+#### 04. 데코레이터 · 공연 조회에 캐시와 로그 더하기
+
+[↑ 원리 04](#p4)
+
+조회 결과를 저장해 두고 재사용하는 캐시와 매 요청을 남기는 로그가 필요. 기존 조회 함수는 그대로 사용
+
+**확인** `withLog(withCache(findEvent))`를 안쪽부터 조립, 호출할 때는 바깥쪽부터 실행
+
+```js
+// decorator.cjs - 함수를 감싸 기능을 더한다
+const findEvent = async (id) => {
+  console.log("DB 조회", id);
+  return {
+    id,
+    title: "겨울 콘서트",
+  };
+};
+
+const withCache = (fn) => {
+  const cache = new Map();
+  return async (id) => {
+    if (!cache.has(id)) {
+      cache.set(id, await fn(id));
+    }
+    return cache.get(id);
+  };
+};
+
+const withLog = (fn) => async (id) => {
+  console.log("요청", id);
+  const result = await fn(id);
+  console.log("응답", result.title);
+  return result;
+};
+
+const find = withLog(withCache(findEvent));
+
+(async () => {
+  await find(1);
+  await find(1); // DB 조회 없음
+})();
+```
+
+1. 첫 호출은 로그 -> 캐시 확인 -> 원본 조회 순서로 들어간다. 결과를 캐시에 넣고 응답 로그를 남김
+2. 두 번째 호출도 바깥의 로그를 거친다. 캐시에 값이 있으므로 원본 함수까지 들어가지 않는다
+3. 감싼 뒤에도 호출자는 `await find(1)`처럼 식별자 하나만 넘긴다
+
+**출력**
+
+```text
+요청 1
+DB 조회 1
+응답 겨울 콘서트
+요청 1
+응답 겨울 콘서트
+```
+
+순서를 `withCache(withLog())`로 바꾸면 캐시에서 바로 반환하는 두 번째 호출은 로그도 남기지 않음. 순차 호출만 다루며 실제 캐시에 만료와 무효화 정책이 필요
+
+<a id="e5"></a>
+
+### 05. 전략 · 회원 등급별로 계산 방법 바꾸기
+
+[↑ 원리 05](#p5)
+
+결제 금액을 정리하는 흐름은 같으나 등급별 할인율은 다르다. 계산 단계만 다른 함수로 넘기는 것
+
+**확인** `checkout`의 두 번째 인수는 계산을 맡은 함수. 등급 확인은 바깥에서 끝내야 한다
+
+```js
+// strategy.cjs - 할인 규칙을 함수로 분리
+const discounts = new Map([
+  ["basic", (price) => price],
+  ["silver", (price) => Math.floor((price * 95) / 100)],
+  ["gold", (price) => Math.floor((price * 90) / 100)],
+]);
+
+const checkout = (price, discount) => ({ price, total: discount(price) });
+
+for (const grade of ["basic", "silver", "gold"]) {
+  console.log(grade, checkout(15000, discounts.get(grade)).total);
+}
+```
+
+1. 반복문이 `grade`로 `discounts`에서 계산 함수를 꺼냄
+2. `checkout`은 현재 등급을 몰라도 `discount(price)` 한 줄로 최종 금액을 구함
+3. `gold`일 때 15,000에 90을 곱하고 100으로 나눈 뒤 소수점 이하를 버린다
+
+**출력**
+
+```text
+basic 15000
+silver 14250
+gold 13500
+```
+
+01번도 `Map`을 쓰지만 그곳의 함수는 객체를 만듬. 여기서 꺼낸 함수는 **계산을 수행**한다. 외부에서 등급을 받는다면 등록된 전략인지 먼저 검사.
+
+<a id="6"></a>
+
+### 06. 옵서버 · 예매 확정을 여러 곳에 알리기
+
+[↑ 원리 06](#p6)
+
+예매가 확정되면 통계와 화면 갱신이 각각 반응. 통계에서 오류가 나도 화면은 갱신하고 싶다.
+
+**확인부분** 구독은 `events.on`, 통지는 `events.emit`이 맡음. `subscribe`는 각 처리기의 실패를 따로 받음
+
+```js
+
+```
