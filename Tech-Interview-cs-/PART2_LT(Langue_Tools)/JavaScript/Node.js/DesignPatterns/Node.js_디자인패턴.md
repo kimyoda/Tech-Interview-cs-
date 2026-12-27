@@ -484,4 +484,108 @@ console.log("emit 이후");
 ```
 
 1. 두 리스너가 같은 사건 이름에 등록. 리스너는 통지를 받았을 때 실행되는 함수
-2. `emit`이 등록한 함수를
+2. `emit`이 등록한 함수를 순서대로 호출. 첫 리스너가 즉시 던진 예외는 감싼 함수의 `catch`에 처리
+3. 두 번쨰 리스너는 `userId`를 읽어 화면 갱신 메시지를 출력
+
+**실행 결과** 이 코드에서 `리스너 실패: 통계 집계 오류` -> `화면 갱신 u1` -> `emit 이후` 순서
+
+`emit`은 리스너가 반환한 Promise의 완료를 기다리지 않는다. 여기서 두 리스너가 곧바로 출력. 실제 비동기 처리가 추가되면 완료 순서가 달라질 수 있고, 프로세스가 종료되면 미처리 작업은 사라질 수 있음
+
+<a id="e7"></a>
+
+### 07. 리포지토리 · 회차와 좌석을 묶어 저장
+
+[↑ 원리 07](#p7)
+
+한 회차의 한 좌석은 한 사람만 보류할 수 있음. 다른 회차라면 같은 좌석 번호를 사용할 수 있음
+
+**먼저 볼 부분** 호출자는 `tryHold`로 보류를 요청. 어떤 키를 쓰고 어디에 저장할지는 `memoryReservations` 안에 있음
+
+```js
+// repository.cjs
+function memoryReservations() {
+  const rows = new Map();
+  const keyOf = (show, seat) => JSON.stringify([show, seat]);
+  return {
+    find(show, seat) {
+      return rows.get(keyOf(show, seat)) ?? null;
+    },
+    async tryHold(show, seat, member) {
+      const key = keyOf(show, seat);
+      if (rows.has(key)) {
+        return "TAKEN";
+      }
+      rows.set(key, Object.freeze({ show, seat, member }));
+      return "HELD";
+    },
+  };
+}
+
+const reservations = memoryReservations();
+Promise.all([
+  reservations.tryHold("evening", "A-1", "u1"),
+  reservations.tryHold("evening", "A-1", "u2"),
+  reservations.tryHold("matinee", "A-1", "u2"),
+]).then((results) => console.log(results));
+```
+
+1. `keyOf`는 회차와 좌석 번호를 한 쌍으로 묶는다. 회원 ID는 좌석을 구별하는 키에 넣지 않음
+2. 첫 번째 저녁 공연 요청이 자리를 차지. 두 번째 요청은 같은 키를 발견
+3. 낮 공연은 별도 키를 쓰므로 같은 A-1 좌석도 다시 보류할 수 있음
+
+**실행 결과** 요청을 나열한 순서대로 `[ 'HELD', 'TAKEN', 'HELD']`가 나온다
+
+구현은 한 프로세스 안에서 확인과 저장 사이에 `await`가 없다. `Promise.all`로 호출해도 여러 서버의 경쟁 상황을 검증할 수 없음. 실제 저장소에서도 같은 회차와 좌석의 중복을 막아야 한다
+
+<a id="e8"></a>
+
+### 08. 상태 · 확정된 보류와 만료된 보류 구별
+
+[↑ 원리 08](#p8)
+
+좌석을 잠시 확보한 상태에서만 확정할 수 있음. 이미 확정되면 늦게 도착한 만료 처리를 무시, 먼저 완료되면 뒤늦은 확정을 무시
+
+**먼저 볼 부분** `state = state.act(...)`에서 현재 상태가 다음 상태를 정한다
+
+```js
+// state.cjs - 요청된 동작을 현재 상태 객체에 위임
+const closed = { act: (_event, _expired) => closed };
+const confirmed = { act: (_event, _expired) => confirmed };
+const held = {
+  act(event, expired) {
+    if (expired) {
+      return closed;
+    }
+    return event === "confirm" ? confirmed : held;
+  },
+};
+
+function reservation() {
+  let state = held;
+  return (event, expired) => {
+    state = state.act(event, expired);
+    return state === held
+      ? "HELD"
+      : state === confirmed
+        ? "CONFIRMED"
+        : "EXPIRED";
+  };
+}
+
+const first = reservation();
+const second = reservation();
+console.log(first("confirm", false), first("expire", true));
+console.log(second("expire", false), first("confirm", true));
+```
+
+1. `reservation()`을 두 번 부르면 각자 독립된 상태를 기억
+2. 첫 번째 대상은 기한 안에 확정되어 `confirmed`가 된다. 그 뒤의 요청에서도 자기 자신을 반환한다
+3. 두 번째 대상은 기한이 지나 `closed`가 된다. 뒤늦은 확정 요청을 받아도 닫힌 상태를 유지
+
+**실행 결과** 첫 줄은 `CONFIRMED CONFIRMED`, 둘째 줄은 `EXPIRED EXPIRED`다.
+
+여기서 `expired`라는 기한 판정값으로 만료를 결정. 실제 서비스에 신뢰할 수 있는 서버 시각과 저장된 상태를 함께 확인
+
+<a id="e9"></a>
+
+### 09. 커맨드 · 지연된 만료 요청 구별
