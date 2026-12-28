@@ -589,3 +589,61 @@ console.log(second("expire", false), first("confirm", true));
 <a id="e9"></a>
 
 ### 09. 커맨드 · 지연된 만료 요청 구별
+
+[↑ 원리 09](#p9)
+
+예전 보류를 해제하는 작업이 늦게 실행되는 동안 같은 좌석에 새 보류가 생겼음. 이전 작업으로 새 보류를 해제하면 안 된다
+
+**확인** `expire`는 실행할 명령을 만듬. `execute`를 부르는 시점에 보류 식별자를 다시 비교
+
+```jS
+// command.cjs
+const expire = (store, holdId) => ({
+  execute: () => store.releaseIfCurrent(holdId),
+});
+const seat = {
+  current: "hold-2",
+  releaseIfCurrent(id) {
+    if (this.current !== id) {
+      return "STALE";
+    }
+    this.current = null;
+    return "RELEASED";
+  },
+};
+const queue = [expire(seat, "hold-1"), expire(seat, "hold-2")];
+console.log(queue.map((command) => command.execute()));
+```
+
+1. 두 명령에 각각 `hold-1`과 `hold-2`가 담긴다. 만들 때는 해제하지 않음.
+2. 실행 담당자는 각 명령의 `execute()`만 호출. 해제 가능 여부는 `releaseIfCurrent`가 판단
+3. 현재 보류는 `hold-2`다. 첫 명령은 오래된 요청으로 처리하고 두 번째 명령만 해제.
+
+**결과** `['STALE', 'RELEASED']`가 나옴.
+
+명령 패턴이 실행 시점을 분리. 오래된 작업을 막는 장치는 **현재 식별자 비교**다. 이 배열은 메모리안 예시이며 별도 서버로 전송할 때 식별자 등 직렬화 가능한 데이터를 보냄
+
+---
+
+<a id="review"></a>
+
+### 헷갈리기 쉬운 패턴 구별
+
+| 비교                     | 구분                         | 예제                                                                          |
+| ------------------------ | ---------------------------- | ----------------------------------------------------------------------------- |
+| 팩토리와 전략            | 생성 절차와 실행 규칙        | 01번은 누가 개체를 준비하는지, 05번은 누가 금액을 계산하는지 봄               |
+| 어댑터와 데코레이터      | 계약이 달라지는지 유지되는지 | 03번은 외부 결제 규약을 바꾼다. 04번은 같은 방식으로 조회하면서 캐시를 더한다 |
+| 전략과 상태              | 발생한 사실과 실행할 요청    | 05번은 선택한 정책에 따라, 08번은 대상의 현재 상태에 따라 달라짐              |
+| 옵서버와 커맨드          | 저장 계약과 일관성 보장      | 06번은 확정되었다고 알림. 09번은 만료 처리를 요청                             |
+| 리포지토리와 동시성 제어 | 저장 계약과 일관성 보장      | 07번에서 저장을 위임하는 코드와 중복을 거부하는 코드를 각각 찾음              |
+
+### 설명
+
+**변경될 부분 -> 분리한 역할 -> 그대로 남은 코드 -> 감수한 비용**
+
+### 참고자료
+
+- [GoF 원서의 분류와 목차](https://www.informit.com/store/design-patterns-elements-of-reusable-object-oriented-9780321700742)에서 생성·구조·행위 패턴의 전체 구성을 확인할 수 있다.
+- Martin Fowler의 [Repository](https://martinfowler.com/eaaCatalog/repository.html)와 [Unit of Work](https://martinfowler.com/eaaCatalog/unitOfWork.html)를 함께 읽으면 저장 접근을 맡는 역할과 변경된 객체를 추적해 반영을 조율하는 역할을 구별할 수 있다.
+- Node.js의 [CommonJS 모듈 캐싱](https://nodejs.org/api/modules.html#caching)은 02번의 객체 공유 범위를 설명한다.
+- Node.js의 [이벤트 API](https://nodejs.org/api/events.html)는 06번에서 리스너를 등록하고 호출하는 방식을 설명한다.
